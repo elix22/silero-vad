@@ -1,0 +1,17 @@
+# svad: Silero VAD v5 (16 kHz) in plain C for Sokol.NET. Upstream (snakers4/silero-vad) has no C library, so the build lives here.
+cmake_minimum_required(VERSION 3.16)
+project(svad C)
+option(BUILD_SHARED_LIBS "a shared library (static on the web)" ON)
+add_library(svad src/svad.c)
+target_include_directories(svad PUBLIC include)
+set_target_properties(svad PROPERTIES C_STANDARD 99 C_VISIBILITY_PRESET hidden)
+if(NOT MSVC)
+    target_link_libraries(svad PRIVATE m)
+endif()
+if(EMSCRIPTEN)
+    target_compile_options(svad PRIVATE -msimd128)   # WebAssembly SIMD: 4 floats at a time (every current browser)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set_target_properties(svad PROPERTIES FRAMEWORK TRUE FRAMEWORK_VERSION A MACOSX_FRAMEWORK_IDENTIFIER com.svad.svad
+        XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "15.0")
+endif()

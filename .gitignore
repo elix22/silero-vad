@@ -48,3 +48,7 @@ target/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Sokol.NET builds (sokol-dev)
+build-*/
+libs/

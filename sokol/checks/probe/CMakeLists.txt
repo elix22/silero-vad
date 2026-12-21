@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(svad_probe C)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../.. svad)
+set_target_properties(svad PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_executable(probe probe.c)
+target_link_libraries(probe PRIVATE svad)

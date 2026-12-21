@@ -1,0 +1,234 @@
+name: Build svad Libraries (Sokol.NET)
+
+# The sokol-dev branch only: master stays a mirror of upstream (github.com/snakers4/silero-vad).
+on:
+  push:
+    branches: [ sokol-dev ]
+    paths:
+      - 'sokol/**'
+      - 'scripts/**'
+      - 'bindings/**'
+      - 'src/silero_vad/data/silero_vad.onnx'
+      - '.github/workflows/build-libs.yml'
+  pull_request:
+    branches: [ sokol-dev ]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the last job commits libs/ back to sokol-dev
+
+concurrency:
+  group: build-libs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ── the weights and the C# bindings: both a fresh generation of what is committed ───────────────────────────────
+  generated:
+    name: Weights + bindings up to date
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: The weights file is silero_vad.onnx's 16 kHz branch
+      run: |
+        cp sokol/weights/silero_vad16k.bin /tmp/committed.bin
+        python3 sokol/tools/onnx_weights.py
+        cmp sokol/weights/silero_vad16k.bin /tmp/committed.bin || { echo "::error::run sokol/tools/onnx_weights.py and commit the result"; exit 1; }
+    - name: Regenerate the bindings; the committed ones must be identical
+      run: |
+        sudo apt-get install -y clang > /dev/null
+        ./scripts/generate-bindings.sh
+        git diff --exit-code -- bindings/ || { echo "::error::run scripts/generate-bindings.sh and commit the result"; exit 1; }
+
+  # ── the same chances as silero_vad.onnx on tests/data/test.wav, on every desktop and in wasm32 ──────────────────
+  probe:
+    name: Probe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, macos-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build the probe (static svad, Release)
+      shell: bash
+      run: |
+        cmake -S sokol/checks/probe -B build-probe -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+        cmake --build build-probe --config Release
+    - name: The same as silero_vad.onnx
+      shell: bash
+      run: |
+        P=$(find build-probe -name "probe" -type f -perm -u+x 2>/dev/null | head -1); [ -n "$P" ] || P=$(find build-probe -name "probe.exe" | head -1)
+        "$P" sokol/weights/silero_vad16k.bin tests/data/test.wav -t > chances.txt
+        python3 sokol/checks/compare.py chances.txt
+
+  probe-web:
+    name: Probe (wasm32 SIMD, Node)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: mymindstorm/setup-emsdk@v14
+      with:
+        version: '3.1.56'
+    - name: Build the web library and the probe; the same as silero_vad.onnx
+      run: |
+        ./scripts/build-svad-web.sh
+        emcc -O2 -msimd128 -Isokol/include sokol/checks/probe/probe.c libs/emscripten/x86/release/svad.a -sALLOW_MEMORY_GROWTH -sNODERAWFS=1 -o probe.js
+        node probe.js sokol/weights/silero_vad16k.bin tests/data/test.wav -t > chances.txt
+        python3 sokol/checks/compare.py chances.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: emscripten-x86
+        path: libs/emscripten/**/*
+        retention-days: 30
+
+  # ── the libraries; each desktop one is also driven from C# through the bindings ─────────────────────────────────
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+    - uses: ilammy/msvc-dev-cmd@v1
+    - name: Build
+      shell: pwsh
+      run: .\scripts\build-svad-windows.ps1
+    - name: Every C# entry point exported
+      run: python sokol/checks/exportcheck.py libs/windows/x64/release/svad.dll
+    - name: C# probe through the bindings
+      shell: bash
+      run: |
+        dotnet build sokol/checks/csprobe -c Release -o csprobe-out
+        cp libs/windows/x64/release/svad.dll csprobe-out/
+        csprobe-out/csprobe.exe sokol/weights/silero_vad16k.bin tests/data/test.wav > chances.txt
+        python sokol/checks/compare.py chances.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: windows-x64
+        path: libs/windows/**/*
+        retention-days: 30
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        arch: [ arm64, x86_64 ]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+    - name: Build
+      run: ./scripts/build-svad-macos.sh ${{ matrix.arch }}
+    - name: Every C# entry point exported
+      run: |
+        D=libs/macos/$([ "${{ matrix.arch }}" = x86_64 ] && echo X64 || echo arm64)/release
+        python3 sokol/checks/exportcheck.py $D/libsvad.dylib
+    - name: C# probe through the bindings (arm64 runner)
+      if: matrix.arch == 'arm64'
+      run: |
+        dotnet build sokol/checks/csprobe -c Release -o csprobe-out
+        cp libs/macos/arm64/release/libsvad.dylib csprobe-out/
+        dotnet csprobe-out/csprobe.dll sokol/weights/silero_vad16k.bin tests/data/test.wav > chances.txt
+        python3 sokol/checks/compare.py chances.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: macos-${{ matrix.arch }}
+        path: libs/macos/**/*
+        retention-days: 30
+
+  build-linux:
+    name: Build Linux (X64)
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+    - name: Build
+      run: ./scripts/build-svad-linux.sh
+    - name: Every C# entry point exported
+      run: python3 sokol/checks/exportcheck.py libs/linux/X64/release/libsvad.so
+    - name: C# probe through the bindings
+      run: |
+        dotnet build sokol/checks/csprobe -c Release -o csprobe-out
+        cp libs/linux/X64/release/libsvad.so csprobe-out/
+        dotnet csprobe-out/csprobe.dll sokol/weights/silero_vad16k.bin tests/data/test.wav > chances.txt
+        python3 sokol/checks/compare.py chances.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: linux-X64
+        path: libs/linux/**/*
+        retention-days: 30
+
+  build-android:
+    name: Build Android (arm64-v8a, armeabi-v7a, x86_64)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: android-actions/setup-android@v3
+      with:
+        packages: ''
+    - name: Install the NDK
+      run: |
+        sdkmanager --install "ndk;27.2.12479018"
+        echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> $GITHUB_ENV
+    - name: Build
+      run: ./scripts/build-svad-android-all.sh
+    - name: 16 KB aligned (every ABI), unversioned soname, every C# entry point exported
+      run: |
+        BIN="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        for abi in arm64-v8a armeabi-v7a x86_64; do
+          so=libs/android/$abi/release/libsvad.so
+          align=$("$BIN/llvm-readelf" -l "$so" | awk '/LOAD/ {print $NF; exit}')
+          [ "$align" = "0x4000" ] || { echo "::error::$so is not 16 KB aligned ($align)"; exit 1; }
+          "$BIN/llvm-readelf" -d "$so" | grep -q 'SONAME.*\[libsvad.so\]' || { echo "::error::$so soname is not libsvad.so"; exit 1; }
+          NM="$BIN/llvm-nm" python3 sokol/checks/exportcheck.py "$so"
+        done
+    - uses: actions/upload-artifact@v4
+      with:
+        name: android-all
+        path: libs/android/**/*
+        retention-days: 30
+
+  build-ios:
+    name: Build iOS (arm64)
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build
+      run: ./scripts/build-svad-ios.sh
+    - name: Every C# entry point exported
+      run: python3 sokol/checks/exportcheck.py libs/ios/release/svad.framework/svad
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ios-arm64
+        path: libs/ios/**/*
+        retention-days: 30
+
+  # ── commit the libraries to sokol-dev, only when every check passed ─────────────────────────────────────────────
+  commit-libs:
+    name: Commit libs/ to sokol-dev
+    needs: [ generated, probe, probe-web, build-windows, build-macos, build-linux, build-android, build-ios ]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/sokol-dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        path: artifacts
+    - name: Assemble and commit
+      run: |
+        rm -rf libs && mkdir -p libs
+        for a in windows-x64:windows macos-arm64:macos macos-x86_64:macos linux-X64:linux emscripten-x86:emscripten android-all:android ios-arm64:ios; do
+          src=artifacts/${a%%:*}; dst=libs/${a##*:}; mkdir -p "$dst"; [ -d "$src" ] && cp -R "$src"/. "$dst"/
+        done
+        find libs -type f | sort
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add -f libs/
+        git commit -m "Auto-update svad libraries [skip ci]" -m "Built from ${{ github.sha }}: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || { echo "no change"; exit 0; }
+        git pull --rebase origin sokol-dev
+        git push origin sokol-dev
